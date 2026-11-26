@@ -24,6 +24,17 @@ DEFAULT_OVERLAY_PRESET = "tekken8"
 from app_paths import app_path, normalize_app_path, normalize_builtin_asset_path, to_app_rel
 
 
+def normalize_report_image_format(value) -> str:
+    fmt = str(value or '').strip().lower().lstrip('.')
+    if fmt == 'jpeg':
+        fmt = 'jpg'
+    return fmt if fmt in ('png', 'jpg', 'webp') else 'png'
+
+
+def normalize_report_image_quality(value) -> int:
+    return max(1, min(100, int(number_setting(value, 92))))
+
+
 def number_setting(value, default: float) -> float:
     """Missing/invalid numbers use the default; an explicit zero never does."""
     try:
@@ -898,6 +909,8 @@ class AppConfig:
     report_weak_point_parts: List[str] = field(default_factory=lambda: list(REPORT_WEAK_POINT_PARTS))
     report_image_enabled: bool = True
     report_image_dir: str = ''
+    report_image_format: str = 'png'
+    report_image_quality: int = 92
     spectator_fight_style_min_attempts: int = 20
     spectator_fight_style_min_landed: int = 10
     spectator_commentary_enabled: bool = True
@@ -1377,6 +1390,8 @@ class AppConfig:
         selected_parts = raw.get("report_weak_point_parts", REPORT_WEAK_POINT_PARTS)
         cfg.report_image_enabled = bool(raw.get('report_image_enabled', True))
         cfg.report_image_dir = str(raw.get('report_image_dir', '') or '')
+        cfg.report_image_format = normalize_report_image_format(raw.get('report_image_format'))
+        cfg.report_image_quality = normalize_report_image_quality(raw.get('report_image_quality'))
         cfg.report_weak_point_parts = [part for part in REPORT_WEAK_POINT_PARTS if part in selected_parts] if isinstance(selected_parts, list) else list(REPORT_WEAK_POINT_PARTS)
         try:
             cfg.spectator_fight_style_min_attempts = max(
@@ -2118,6 +2133,8 @@ class AppConfig:
             "report_weak_point_parts": list(self.report_weak_point_parts),
             "report_image_enabled": bool(self.report_image_enabled),
             "report_image_dir": str(self.report_image_dir or ''),
+            "report_image_format": normalize_report_image_format(self.report_image_format),
+            "report_image_quality": normalize_report_image_quality(self.report_image_quality),
             "spectator_fight_style_min_attempts": int(
                 max(1, min(500, self.spectator_fight_style_min_attempts))
             ),

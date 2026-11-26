@@ -9,10 +9,44 @@ import unittest
 from unittest.mock import Mock, patch
 
 from config_model import AppConfig
-from report_images import ReportImageExporter, browser_executable, image_metadata, render_html, save_png
+from report_images import ReportImageExporter, browser_executable, daily_report_target, image_metadata, render_html, save_png, save_report_image
 
 
 class ReportImagesTests(unittest.TestCase):
+    def test_jpeg_and_webp_encode_with_requested_quality_and_original_dimensions(self):
+        from PyQt6.QtGui import QImage, QImageReader, QColor
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp, '리포트.png')
+            image = QImage(1920, 1080, QImage.Format.Format_RGB32)
+            image.fill(QColor(20, 220, 180))
+            self.assertTrue(image.save(str(source), 'PNG'))
+            for extension, codec in (('jpg', 'jpeg'), ('webp', 'webp')):
+                with self.subTest(extension=extension):
+                    target = str(Path(temp, f'001.{extension}'))
+                    save_report_image(str(source), target, 'test', extension, 88)
+                    reader = QImageReader(target)
+                    try:
+                        self.assertEqual(bytes(reader.format()).decode(), codec)
+                        result = reader.read()
+                    finally:
+                        del reader
+                    self.assertEqual((result.width(), result.height()), (1920, 1080))
+                    self.assertTrue(all(abs(a-b) <= 5 for a,b in zip(result.pixelColor(100, 100).getRgb()[:3], (20, 220, 180))))
+
+    def test_daily_index_migrates_preserving_png_and_numbering_across_formats(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with sqlite3.connect(root / '.report-index.sqlite3') as db:
+                db.execute('CREATE TABLE reports (match_id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE)')
+                db.execute("INSERT INTO reports VALUES ('original', 1)")
+            db.close()
+            (root / '2.JPEG').write_bytes(b'existing')
+            self.assertEqual(Path(daily_report_target(root, 'original', 'webp')).name, '001.png')
+            self.assertEqual(Path(daily_report_target(root, 'second', 'webp')).name, '003.webp')
+            self.assertEqual(Path(daily_report_target(root, 'second', 'jpg')).name, '003.webp')
+            self.assertEqual(Path(daily_report_target(root, 'third', 'jpg')).name, '004.jpg')
+
     @unittest.skipUnless(shutil.which('node'), 'Node needed for browser function test')
     def test_final_report_badge_uses_method_only_for_winning_corner(self):
         from browser_overlay import BrowserOverlayServer
@@ -30,12 +64,12 @@ const badges=e=>{
     return [...el.innerHTML.matchAll(/<span class="rrResultBadge [^"]+">([^<]+)<\\/span>/g)].map(m=>m[1]);
 };
 const final={isFinal:true,winner:'blue',blue:{name:'BLUE-NAME'},red:{name:'RED-NAME'}};
-for(const [method,label] of [['TKO','TKO'],['KO','KO'],['판정','판정승'],['KO/TKO','KO/TKO'],['unknown','WIN']]){
+for(const [method,label] of [['TKO','WIN · TKO'],['KO','WIN · KO'],['판정','WIN · 판정승'],['KO/TKO','WIN · KO/TKO'],['unknown','WIN']]){
     assert.deepEqual(badges({...final,resultMethod:method}),[label]);
     assert(el.innerHTML.includes('BLUE-NAME</div><span class="rrResultBadge'));
 }
-assert.deepEqual(badges({...final,winner:'red',matchResult:{method:'decision'}}),['판정승']);
-assert(el.innerHTML.includes('판정승</span><div class="rrNameBig">RED-NAME'));
+assert.deepEqual(badges({...final,winner:'red',matchResult:{method:'decision'}}),['WIN · 판정승']);
+assert(el.innerHTML.includes('WIN · 판정승</span><div class="rrNameBig">RED-NAME'));
 assert.deepEqual(badges({...final,winner:'draw',resultMethod:'TKO'}),['DRAW','DRAW']);
 assert.deepEqual(badges({...final,isFinal:false,resultMethod:'TKO'}),[]);
 assert.deepEqual(badges({...final,isFinal:false,showWinner:true,resultMethod:'TKO'}),['WIN']);
@@ -115,9 +149,12 @@ assert.deepEqual(badges({...final,isFinal:false,showWinner:true,resultMethod:'TK
             self.assertFalse(restarted.enqueue(first))
             self.assertTrue(restarted.enqueue(dict(first, reportRevision=1, winner='red')))
             self.assertEqual(restarted.queue.get_nowait(), str(target))
-            self.assertTrue(restarted.enqueue(report('two', [row for row in self.journal()
-                                                             if row['match_session_id'] == 'two'])))
-            self.assertEqual(restarted.queue.get_nowait(), str(day / '003.png'))
+            second = report('two', [row for row in self.journal() if row['match_session_id'] == 'two'])
+            second['_reportImage'].update(format='webp', quality=88)
+            self.assertTrue(restarted.enqueue(second))
+            queued = restarted.queue.get_nowait()
+            self.assertEqual(queued, str(day / '003.webp'))
+            self.assertEqual(restarted.latest[queued]['quality'], 88)
             self.assertEqual((day / '2.PNG').read_bytes(), b'existing')
 
             next_day = [dict(source='match_result_summary', match_session_id='three', wall_time='2026-11-15T10:00:00')]
@@ -139,7 +176,7 @@ assert.deepEqual(badges({...final,isFinal:false,showWinner:true,resultMethod:'TK
     def test_settings_panel_updates_cfg_without_saving_or_changing_broadcast(self):
         import subprocess,sys
         code='''
-from PyQt6.QtWidgets import QApplication,QCheckBox,QLineEdit,QPushButton
+from PyQt6.QtWidgets import QApplication,QCheckBox,QLineEdit,QPushButton,QComboBox,QSpinBox
 from unittest.mock import Mock
 from config_model import AppConfig
 from report_images import create_settings_panel
@@ -149,6 +186,10 @@ panel.findChild(QCheckBox).setChecked(False)
 panel.findChild(QLineEdit).setText('report-output')
 assert cfg.report_image_enabled is False and cfg.report_image_dir=='report-output'
 assert changed.called and not test.called
+fmt=panel.findChild(QComboBox); quality=panel.findChild(QSpinBox)
+assert not quality.isEnabled()
+fmt.setCurrentIndex(fmt.findData('webp')); quality.setValue(88)
+assert quality.isEnabled() and cfg.report_image_format=='webp' and cfg.report_image_quality==88
 for button in panel.findChildren(QPushButton):
  if button.text().startswith('마지막'):button.click()
 assert test.call_count==1
@@ -160,10 +201,12 @@ assert test.call_count==1
     def test_config_round_trip(self):
         with tempfile.TemporaryDirectory() as temp:
             config=AppConfig();config.report_image_enabled=False;config.report_image_dir='리포트 PNG'
+            config.report_image_format='webp';config.report_image_quality=87
             path=os.path.join(temp,'config.json');config.to_json(path)
             restored=AppConfig.from_json(path)
             self.assertFalse(restored.report_image_enabled)
             self.assertEqual(restored.report_image_dir,'리포트 PNG')
+            self.assertEqual((restored.report_image_format,restored.report_image_quality),('webp',87))
 
     def test_export_html_isolated_from_live_polling_and_script_injection(self):
         html=render_html('<body><script>startStateStream();</script><script src="/studio-runtime.js"></script></body>',

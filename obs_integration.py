@@ -596,6 +596,7 @@ class ObsIntegration:
                 self._events.put({
                     "type": "stream_state",
                     "active": active,
+                    "output_state": str(event_data.get("outputState") or ""),
                     "duration_ms": int(event_data.get("outputDuration", 0) or 0),
                 })
             elif event_type == "ReplayBufferSaved":
@@ -651,6 +652,7 @@ class ObsIntegration:
                 self._events.put({
                     "type": "stream_state",
                     "active": bool(response.get("outputActive", False)),
+                    "reconnecting": bool(response.get("outputReconnecting", False)),
                     "duration_ms": int(response.get("outputDuration", 0) or 0),
                 })
             elif request_type == "GetVersion":

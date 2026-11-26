@@ -11435,6 +11435,7 @@ class SettingsDialog(QDialog):
         return bool(ok)
 
     def _test_report_image_save(self):
+        from report_images import image_export_options
         controller = self.controller
         overlay = getattr(controller, 'browser_overlay', None) if controller else None
         reports = dict(getattr(controller, '_diagnostic_reports', {}) or {}) if controller else {}
@@ -11446,7 +11447,9 @@ class SettingsDialog(QDialog):
         folder = str(getattr(self.cfg, 'report_image_dir', '') or '').strip() or 'ReportImages'
         if not os.path.isabs(folder):
             folder = os.path.join(root, folder)
-        report['_reportImage'] = dict(folder=folder, filename='TEST_' + datetime.now().strftime('%Y-%m-%d_%H-%M-%S') + '.png')
+        options = image_export_options(self.cfg)
+        filename = 'TEST_' + datetime.now().strftime('%Y-%m-%d_%H-%M-%S') + '.' + options['format']
+        report['_reportImage'] = dict(folder=folder, filename=filename, **options)
         if overlay.report_images.enqueue(report):
             QMessageBox.information(self, '리포트 이미지', '저장을 요청했습니다. 보통 몇 초 걸립니다.\n저장 폴더: ' + folder + '\n실패하면 진단기록의 report_image_failed에 원인이 남습니다.\n테스트는 방송 경기 번호를 늘리지 않습니다.')
         else:
@@ -22784,14 +22787,17 @@ class MainApp(QObject):
         return f"{base} | 보정 {int(getattr(self.cfg, 'chapter_offset_sec', 0)):+d}s"
 
     def _report_image_metadata(self, report):
-        from report_images import image_metadata
+        from report_images import image_export_options, image_metadata
         if not bool(getattr(self.cfg, 'report_image_enabled', True)):
             return None
         root = os.path.dirname(os.path.abspath(self.cfg_path)) if self.cfg_path else get_app_base_dir()
         folder = str(getattr(self.cfg, 'report_image_dir', '') or '').strip() or 'ReportImages'
         if not os.path.isabs(folder):
             folder = os.path.join(root, folder)
-        return image_metadata(report, list(getattr(self, '_chapter_events', []) or []), folder)
+        metadata = image_metadata(report, list(getattr(self, '_chapter_events', []) or []), folder)
+        if metadata:
+            metadata.update(image_export_options(self.cfg))
+        return metadata
 
     def _chapter_log_dir(self) -> str:
         base_dir = os.path.dirname(os.path.abspath(self.cfg_path)) if self.cfg_path else get_app_base_dir()
@@ -22826,8 +22832,8 @@ class MainApp(QObject):
 
         Older builds closed the journal immediately.  Some OBS/YouTube
         reconnects report inactive for only a few seconds even though the VOD
-        continues.  The closed marker and the next journal's first wall time
-        give us an unambiguous repair signal.
+        continues. A short gap alone can also be an intentional stop/start:
+        require a separately recorded interruption before joining anything.
         """
         if not events:
             return events
@@ -22841,6 +22847,8 @@ class MainApp(QObject):
         output_dir = os.path.dirname(os.path.abspath(path))
         candidates = []
         for marker in glob.glob(os.path.join(output_dir, "chapters_*.jsonl.closed")):
+            if not os.path.isfile(marker[:-len(".closed")] + ".obs_interrupted"):
+                continue
             try:
                 raw_closed = Path(marker).read_text(encoding="utf-8").strip()
                 closed_at = datetime.fromisoformat(raw_closed).timestamp() if raw_closed else os.path.getmtime(marker)
@@ -22955,7 +22963,7 @@ class MainApp(QObject):
         *,
         max_age_sec: float = 21600.0,
         expected_anchor_epoch: float = 0.0,
-        anchor_tolerance_sec: float = 180.0,
+        anchor_tolerance_sec: float = 5.0,
     ) -> bool:
         """Reattach chapter state only when it belongs to the current OBS stream."""
         if self._chapter_events or self._chapter_jsonl_path:
@@ -22987,14 +22995,15 @@ class MainApp(QObject):
                 anchor = float(events[0].get("anchor_epoch", 0.0) or 0.0)
             except Exception:
                 anchor = 0.0
-            if anchor <= 0 or anchor > now + 60 or now - anchor > max(60.0, float(max_age_sec or 0.0)):
+            if anchor <= 0 or anchor > now + 60 or (not expected_anchor_epoch and now - anchor > max(60.0, float(max_age_sec or 0.0))):
                 continue
             # On a cold app start OBS supplies its current stream duration.
             # The duration-derived stream start is a reliable session identity:
             # do not attach yesterday's/open previous chapter after OBS itself
             # has been stopped and started again while TimerAuto was closed.
             try:
-                saved_stream_start = float(events[0].get("obs_stream_start_epoch", 0.0) or 0.0)
+                saved_stream_start = next((stamp for event in reversed(events)
+                                           if (stamp := float(event.get("obs_stream_start_epoch", 0.0) or 0.0)) > 0), 0.0)
             except Exception:
                 saved_stream_start = 0.0
             interrupted_marker = path + ".obs_interrupted"
@@ -23016,6 +23025,10 @@ class MainApp(QObject):
                     )
                     continue
             self._chapter_events = events
+            # Old builds could create the journal at app startup while already live.
+            # An earlier VOD anchor deliberately kept through reconnects is valid.
+            if saved_stream_start > 0 and anchor - saved_stream_start > 5.0:
+                anchor = saved_stream_start
             # A repaired journal can deliberately use the original YouTube
             # broadcast anchor while OBS's output identity reflects a later
             # reconnect.  Future chapter timestamps must keep using the
@@ -23043,9 +23056,10 @@ class MainApp(QObject):
                 str(event.get("dedupe_key") or "").strip()
                 for event in events if str(event.get("dedupe_key") or "").strip()
             }
-            latest = max(events, key=lambda event: int(event.get("elapsed_sec", 0) or 0))
+            latest = max((event for event in events if event.get("source") != "chapter_obs_identity"),
+                         key=self._chapter_export_elapsed, default={})
             self._chapter_last_title = str(latest.get("title") or "")
-            self._chapter_last_elapsed = int(latest.get("elapsed_sec", 0) or 0)
+            self._chapter_last_elapsed = self._chapter_export_elapsed(latest)
             logging.info("CHAPTER_SESSION_RESUMED path=%s events=%s", path, len(events))
             if interrupted_resume:
                 logging.info("CHAPTER_SESSION_RESUMED_AFTER_OBS_INTERRUPT path=%s", path)
@@ -23107,8 +23121,21 @@ class MainApp(QObject):
             self._chapter_jsonl_path,
         )
 
+    def _update_chapter_obs_identity(self, stream_start: float):
+        self._chapter_obs_stream_start_epoch = stream_start
+        if not self._chapter_jsonl_path:
+            return
+        marker = dict(source="chapter_obs_identity", title="OBS stream identity",
+                      anchor_epoch=self._chapter_anchor_epoch(), obs_stream_start_epoch=stream_start,
+                      wall_time=datetime.now().isoformat(timespec="seconds"))
+        try:
+            with open(self._chapter_jsonl_path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(marker, ensure_ascii=False) + "\n")
+        except OSError:
+            logging.exception("CHAPTER_OBS_IDENTITY_SAVE_FAIL")
+
     def _sync_chapter_anchor_now(self, obs_stream_start_epoch: float = 0.0):
-        self.cfg.chapter_anchor_epoch = float(time.time())
+        self.cfg.chapter_anchor_epoch = float(obs_stream_start_epoch or time.time())
         self._reset_chapter_session(clear_events=True)
         try:
             self._chapter_obs_stream_start_epoch = max(0.0, float(obs_stream_start_epoch or 0.0))
@@ -23675,6 +23702,7 @@ class MainApp(QObject):
         elif winner_side == "draw":
             winner_name = "무승부"
         result_data = dict(report.get("matchResult") or {})
+        source = str(report.get("resultSource") or result_data.get("source") or "").strip()
         method = self._chapter_result_method_text(
             str(report.get("resultMethod") or result_data.get("method") or "")
         )
@@ -23692,6 +23720,9 @@ class MainApp(QObject):
             "winner_side": winner_side,
             "winner_name": winner_name,
             "result_method": method,
+            # A results-state point lead is provisional without winner.txt.
+            # Keep the journal row for PNG export and later official revisions.
+            "result_confirmed": winner_side in ("blue", "red", "draw") and source not in ("scores.csv", "pending"),
             "blue_total": blue_total,
             "red_total": red_total,
             "rounds": rounds,
@@ -23734,7 +23765,11 @@ class MainApp(QObject):
         if raw_elapsed is None:
             # Older journals already include their record-time correction.
             raw_elapsed = int(event.get("elapsed_sec", 0) or 0) - int(event.get("offset_sec", 0) or 0)
-        return max(0, int(raw_elapsed) + int(getattr(self.cfg, "chapter_offset_sec", 0) or 0))
+        recorded_anchor = float(event.get("anchor_epoch", 0) or 0)
+        delta = recorded_anchor - self._chapter_anchor_epoch() if recorded_anchor > 0 else 0
+        if event.get("source") == "obs_websocket" and event.get("title") == "방송 시작" and delta > 5:
+            return 0
+        return max(0, int(raw_elapsed + delta) + int(getattr(self.cfg, "chapter_offset_sec", 0) or 0))
 
     def _export_chapter_txt(self) -> str:
         if not self._chapter_events:
@@ -23743,9 +23778,15 @@ class MainApp(QObject):
         hide_time = bool(getattr(self.cfg, "chapter_hide_time", False))
         anchor = self._chapter_anchor_epoch()
         anchor_label = datetime.fromtimestamp(anchor).strftime("%Y-%m-%d %H:%M:%S")
+        confirmed_sessions = {str(ev.get("match_session_id") or "") for ev in self._chapter_events
+                              if ev.get("source") == "match_result_summary" and ev.get("result_confirmed") is not False}
         chapter_events = [
             ev for ev in self._chapter_events
-            if str(ev.get("source") or "") != "match_result_summary"
+            if ev.get("source") not in ("match_result_summary", "chapter_obs_identity")
+            and not (ev.get("source") == "obs_websocket" and ev.get("title") == "방송 시작"
+                     and self._chapter_export_elapsed(ev) <= max(0, int(getattr(self.cfg, "chapter_offset_sec", 0) or 0)))
+            and not (ev.get("source") in ("spectatorlog_vs_intro", "match_archive_recovery")
+                     and ev.get("match_session_id") and str(ev["match_session_id"]) not in confirmed_sessions)
         ]
         end_sec = max((self._chapter_export_elapsed(ev) for ev in chapter_events), default=0)
         lines = [
@@ -23770,7 +23811,7 @@ class MainApp(QObject):
         latest_results = {}
         result_order = []
         for event in self._chapter_events:
-            if str(event.get("source") or "") != "match_result_summary":
+            if event.get("source") != "match_result_summary" or event.get("result_confirmed") is False:
                 continue
             key = str(event.get("match_session_id") or "").strip()
             if not key:
@@ -25348,6 +25389,10 @@ class MainApp(QObject):
                     # OBS-not-ready race when OBS was launched second.
                     logging.info("OBS_CAPTURE_OUTPUTS_AUTO_ENABLE_ARMED")
             elif kind == "stream_state":
+                output_state = str(event.get("output_state") or "").removeprefix("OBS_WEBSOCKET_OUTPUT_")
+                if output_state in ("STARTING", "STOPPING", "RECONNECTING") or event.get("reconnecting"):
+                    logging.info("OBS_STREAM_TRANSITION state=%s reconnecting=%s", output_state, bool(event.get("reconnecting")))
+                    continue
                 active = bool(event.get("active", False))
                 previous = self._obs_stream_active
                 self._obs_stream_active = active
@@ -25389,6 +25434,8 @@ class MainApp(QObject):
                             self._chapter_stream_stop_generation += 1
                             logging.info("CHAPTER_OBS_INTERRUPT_RESUMED_IN_PROCESS path=%s", self._chapter_jsonl_path)
                         if resumed:
+                            if recovering_interrupt or previous is False:
+                                self._update_chapter_obs_identity(time.time() - duration_sec)
                             self._chapter_obs_interrupt_pending_until = 0.0
                             self._obs_unexpected_disconnect_at = 0.0
                             self._clear_chapter_obs_interrupt()
@@ -25405,16 +25452,11 @@ class MainApp(QObject):
                                 elapsed_sec=0,
                                 dedupe_key=f"obs-stream:{int(time.time())}",
                             )
-                elif (not active) and previous is True:
+                elif not active and (previous is True or (output_state == "STOPPED" and self._chapter_obs_interrupt_pending_until)):
                     disconnect_at = float(getattr(self, "_obs_unexpected_disconnect_at", 0.0) or 0.0)
-                    unexpected = disconnect_at > 0 and (time.time() - disconnect_at) <= 120.0
-                    if bool(getattr(self.cfg, "obs_auto_chapter_enabled", False)):
-                        # StreamStateChanged can briefly report inactive while
-                        # OBS reconnects the same YouTube live output.  Closing
-                        # immediately split one VOD into multiple chapter files.
-                        # Give a clean-looking stop a short grace period, and an
-                        # observed OBS disconnect/restart a longer one.
-                        grace_sec = 180.0 if unexpected else 15.0
+                    unexpected = output_state != "STOPPED" and disconnect_at > 0 and (time.time() - disconnect_at) <= 120.0
+                    if unexpected and bool(getattr(self.cfg, "obs_auto_chapter_enabled", False)):
+                        grace_sec = 180.0
                         self._chapter_obs_interrupt_pending_until = time.time() + grace_sec
                         self._chapter_stream_stop_generation += 1
                         stop_generation = int(self._chapter_stream_stop_generation)
@@ -25432,6 +25474,9 @@ class MainApp(QObject):
                             lambda generation=stop_generation: self._confirm_chapter_stream_stopped(generation),
                         )
                     else:
+                        self._chapter_obs_interrupt_pending_until = 0.0
+                        self._obs_unexpected_disconnect_at = 0.0
+                        self._chapter_stream_stop_generation += 1
                         self._schedule_source_record_incoming_clear()
                         self._close_chapter_session()
                         if bool(getattr(self.cfg, "obs_chapter_export_on_stop", False)):

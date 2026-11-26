@@ -11,6 +11,54 @@ from timerauto import MainApp, SettingsDialog
 
 
 class ChapterResumeTests(unittest.TestCase):
+    def test_obs_reconnect_identity_survives_timer_restart_without_resetting_vod_clock(self):
+        with tempfile.TemporaryDirectory() as root:
+            old_start = time.time() - 3600
+            new_obs_start = old_start + 1800
+            app = self._app(root)
+            app._sync_chapter_anchor_now(obs_stream_start_epoch=old_start)
+            app._append_chapter_event("First Match", elapsed_sec=60)
+            app._update_chapter_obs_identity(new_obs_start)
+            reopened = self._app(root)
+            self.assertTrue(reopened._resume_chapter_session(expected_anchor_epoch=new_obs_start))
+            self.assertEqual(reopened._chapter_anchor_epoch(), old_start)
+            with open(reopened._chapter_txt_path, encoding="utf-8") as stream:
+                text = stream.read()
+            self.assertIn("01:00 First Match", text)
+            self.assertNotIn("OBS stream identity", text)
+
+    def test_midstream_anchor_and_rebase_of_legacy_rows(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = self._app(root)
+            obs_start = time.time() - 7 * 3600
+            app._sync_chapter_anchor_now(obs_stream_start_epoch=obs_start)
+            self.assertEqual(app._chapter_anchor_epoch(), obs_start)
+            app.cfg.chapter_offset_sec = 3
+            legacy_anchor = obs_start + 12683.5
+            path = os.path.join(root, "chapters_legacy.jsonl")
+            with open(path, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(dict(title="Match", anchor_epoch=legacy_anchor,
+                                             obs_stream_start_epoch=obs_start, elapsed_raw_sec=92)) + "\n")
+            self.assertTrue(app._resume_chapter_session(expected_anchor_epoch=obs_start))
+            with open(app._chapter_txt_path, encoding="utf-8") as stream:
+                self.assertIn("3:32:58 Match", stream.read())
+
+    def test_unconfirmed_match_is_not_exported_until_official_revision(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = self._app(root)
+            app._append_chapter_event("Blue VS Red", dict(source="spectatorlog_vs_intro", match_session_id="a"), elapsed_sec=60)
+            app._append_chapter_event("Canceled VS Match", dict(source="spectatorlog_vs_intro", match_session_id="b"), elapsed_sec=90)
+            report = dict(isFinal=True, matchSessionId="a", winner="blue", resultSource="scores.csv")
+            self.assertTrue(app._record_chapter_match_result(report))
+            with open(app._chapter_txt_path, encoding="utf-8") as stream:
+                self.assertNotIn("VS", stream.read())
+            self.assertTrue(app._record_chapter_match_result(dict(report, resultSource="winner.txt")))
+            with open(app._chapter_txt_path, encoding="utf-8") as stream:
+                text = stream.read()
+            self.assertIn("01:00 Blue VS Red", text)
+            self.assertIn("[경기 1]", text)
+            self.assertNotIn("Canceled VS Match", text)
+
     def test_export_reapplies_current_offset_to_existing_journal_without_accumulating(self):
         with tempfile.TemporaryDirectory() as root:
             app = self._app(root)
@@ -242,7 +290,7 @@ class ChapterResumeTests(unittest.TestCase):
             self.assertIn("최종 점수: 18 - 20", text)
             self.assertNotIn("최종 점수: 19 - 20", text)
 
-    def test_brief_obs_inactive_state_does_not_split_the_chapter(self):
+    def test_confirmed_obs_disconnect_can_resume_the_chapter(self):
         class FakeObsIntegration:
             def __init__(self):
                 self.events = []
@@ -251,13 +299,15 @@ class ChapterResumeTests(unittest.TestCase):
                 events, self.events = self.events, []
                 return events
 
-        app = self._app(tempfile.mkdtemp())
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        app = self._app(root.name)
         app.cfg.obs_auto_chapter_enabled = True
         app.cfg.obs_chapter_export_on_stop = True
         app.cfg.obs_chapter_add_start_event = True
         app.obs_integration = FakeObsIntegration()
         app._obs_stream_active = True
-        app._obs_unexpected_disconnect_at = 0.0
+        app._obs_unexpected_disconnect_at = time.time()
         app._chapter_obs_interrupt_pending_until = 0.0
         app._chapter_stream_stop_generation = 0
         app._source_record_incoming_clear_generation = 0
@@ -274,13 +324,47 @@ class ChapterResumeTests(unittest.TestCase):
         with patch("timerauto.QTimer.singleShot", side_effect=lambda delay, callback: callbacks.append((delay, callback))):
             app._poll_obs_integration()
         self.assertFalse(closed)
-        self.assertEqual(callbacks[0][0], 15000)
+        self.assertEqual(callbacks[0][0], 180000)
 
         app.obs_integration.events = [{"type": "stream_state", "active": True, "duration_ms": 0}]
         app._poll_obs_integration()
         callbacks[0][1]()
         self.assertFalse(closed)
         self.assertEqual(app._chapter_jsonl_path, os.path.join(app.cfg.chapter_output_dir, "chapters_live.jsonl"))
+        with open(app._chapter_jsonl_path, encoding="utf-8") as stream:
+            self.assertEqual(json.loads(stream.read())["source"], "chapter_obs_identity")
+
+    def test_obs_stop_and_immediate_start_split_but_reconnect_does_not(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = self._app(root)
+            app.cfg.obs_auto_chapter_enabled = True
+            app.cfg.obs_chapter_add_start_event = True
+            app._obs_stream_active = True
+            app._obs_unexpected_disconnect_at = 0.0
+            app._chapter_obs_interrupt_pending_until = 0.0
+            app._chapter_stream_stop_generation = 0
+            app._source_record_incoming_clear_generation = 0
+            app._schedule_source_record_incoming_clear = Mock()
+            app.obs_integration = Mock()
+            app._sync_chapter_anchor_now(obs_stream_start_epoch=time.time() - 3600)
+            app._append_chapter_event("First broadcast", elapsed_sec=60)
+            path = app._chapter_jsonl_path
+
+            def state(active, output):
+                app.obs_integration.drain_events.return_value = [dict(
+                    type="stream_state", active=active, output_state="OBS_WEBSOCKET_OUTPUT_" + output)]
+                app._poll_obs_integration()
+
+            state(False, "RECONNECTING")
+            state(True, "RECONNECTED")
+            self.assertEqual(app._chapter_jsonl_path, path)
+            self.assertFalse(os.path.exists(path + ".closed"))
+            state(False, "STOPPING")
+            state(False, "STOPPED")
+            self.assertTrue(os.path.isfile(path + ".closed"))
+            state(True, "STARTED")
+            self.assertNotEqual(app._chapter_jsonl_path, path)
+            self.assertEqual([event["title"] for event in app._chapter_events], ["방송 시작"])
 
     def test_restart_repairs_an_already_split_chapter_from_previous_txt(self):
         with tempfile.TemporaryDirectory() as root:
@@ -309,6 +393,11 @@ class ChapterResumeTests(unittest.TestCase):
             }
             with open(current_path, "w", encoding="utf-8") as stream:
                 stream.write(json.dumps(current_event, ensure_ascii=False) + "\n")
+
+            app = self._app(root)
+            self.assertTrue(app._resume_chapter_session(expected_anchor_epoch=reconnect_at))
+            self.assertEqual(len(app._chapter_events), 1)  # A short gap alone is not proof of interruption.
+            open(prior_base + ".jsonl.obs_interrupted", "w", encoding="utf-8").close()
 
             app = self._app(root)
             app.cfg.chapter_offset_sec = 3

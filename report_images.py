@@ -19,6 +19,14 @@ import uuid
 
 from diagnostics import diagnostics as DIAG
 
+IMAGE_FORMATS = {'png': 'PNG', 'jpg': 'JPEG', 'webp': 'WEBP'}
+
+
+def image_export_options(cfg):
+    from config_model import normalize_report_image_format, normalize_report_image_quality
+    return dict(format=normalize_report_image_format(getattr(cfg, 'report_image_format', 'png')),
+                quality=normalize_report_image_quality(getattr(cfg, 'report_image_quality', 92)))
+
 
 def image_metadata(report, events, folder):
     """Use the recorded match date, independent of the active broadcast."""
@@ -44,7 +52,7 @@ def image_metadata(report, events, folder):
     return dict(folder=str(Path(folder) / date), dailyMatchId=key)
 
 
-def daily_report_target(folder, match_id):
+def daily_report_target(folder, match_id, image_format='png'):
     """Reserve one stable filename per match, even across application restarts."""
     folder = Path(folder).absolute()
     folder.mkdir(parents=True, exist_ok=True)
@@ -53,21 +61,26 @@ def daily_report_target(folder, match_id):
         with db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS reports '
-                       '(match_id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE)')
-            reserved = db.execute('SELECT number FROM reports WHERE match_id = ?', (match_id,)).fetchone()
+                       "(match_id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, extension TEXT NOT NULL DEFAULT 'png')")
+            if not any(row[1] == 'extension' for row in db.execute('PRAGMA table_info(reports)')):
+                db.execute("ALTER TABLE reports ADD COLUMN extension TEXT NOT NULL DEFAULT 'png'")
+            reserved = db.execute('SELECT number, extension FROM reports WHERE match_id = ?', (match_id,)).fetchone()
             if reserved:
-                number = reserved[0]
+                number, image_format = reserved
+                if image_format not in IMAGE_FORMATS:
+                    raise ValueError('Invalid report index image format')
             else:
                 last = db.execute('SELECT COALESCE(MAX(number), 0) FROM reports').fetchone()[0]
                 for path in folder.iterdir():
-                    match = re.fullmatch(r'([0-9]{1,18})\.png', path.name, flags=re.IGNORECASE)
+                    match = re.fullmatch(r'([0-9]{1,18})\.(?:png|jpe?g|webp)', path.name, flags=re.IGNORECASE)
                     if match:
                         last = max(last, int(match[1]))
                 number = last + 1
-                db.execute('INSERT INTO reports VALUES (?, ?)', (match_id, number))
+                db.execute('INSERT INTO reports (match_id, number, extension) VALUES (?, ?, ?)',
+                           (match_id, number, image_format))
     finally:
         db.close()
-    return str(folder / f'{number:03d}.png')
+    return str(folder / f'{number:03d}.{image_format}')
 
 
 def browser_executable():
@@ -83,15 +96,22 @@ def browser_executable():
 
 
 def save_png(source, target, token):
-    """Use the app's existing Qt PNG codec, not an optional Pillow install."""
-    from PyQt6.QtGui import QImage
+    save_report_image(source, target, token, 'png')
+
+
+def save_report_image(source, target, token, image_format, quality=92):
+    """Use the bundled Qt codecs and replace the target only after a successful encode."""
+    from PyQt6.QtGui import QImage, QImageWriter
     image = QImage(source)
     if image.isNull() or (image.width(), image.height()) != (1920, 1080):
-        raise RuntimeError(f'리포트 PNG 크기/읽기 오류: {image.width()}x{image.height()}')
+        raise RuntimeError(f'리포트 이미지 크기/읽기 오류: {image.width()}x{image.height()}')
     staging = target + '.' + token + '.tmp'
     try:
-        if not image.save(staging, 'PNG'):
-            raise OSError('리포트 PNG를 저장하지 못했습니다. 폴더 권한·남은 용량을 확인해 주세요.')
+        codec = IMAGE_FORMATS[image_format]
+        if codec.lower().encode('ascii') not in QImageWriter.supportedImageFormats():
+            raise RuntimeError(f'이 설치본에 리포트 {image_format.upper()} 저장 코덱이 없습니다.')
+        if not image.save(staging, codec, quality if image_format != 'png' else -1):
+            raise OSError(f'리포트 {image_format.upper()} 저장 실패: 저장 폴더 권한·남은 용량을 확인해 주세요.')
         os.replace(staging, target)
     finally:
         if os.path.isfile(staging):
@@ -162,12 +182,14 @@ class ReportImageExporter:
         if not folder:
             return False
         try:
+            from config_model import normalize_report_image_format, normalize_report_image_quality
             daily_match = meta.get('dailyMatchId')
             if daily_match:
                 if daily_match != str(report.get('matchSessionId') or '') or report.get('_reportImageTest'):
                     return False
-                target = daily_report_target(folder, daily_match)
-            elif name.endswith('.png') and os.path.basename(name) == name and '/' not in name and '\\' not in name:
+                target = daily_report_target(folder, daily_match, normalize_report_image_format(meta.get('format')))
+            elif (Path(name).suffix.lower()[1:] in IMAGE_FORMATS and os.path.basename(name) == name
+                  and '/' not in name and '\\' not in name):
                 target = os.path.abspath(os.path.join(folder, name))
             else:
                 return False
@@ -202,7 +224,7 @@ class ReportImageExporter:
                             images['/image/' + side] = 'data:image/png;base64,' + base64.b64encode(Path(path).read_bytes()).decode('ascii')
                     state['events'] = []
                 job = dict(report=frozen, state=state, images=images, target=target,
-                           revision=revision, signature=signature)
+                           revision=revision, signature=signature, quality=normalize_report_image_quality(meta.get('quality')))
                 if target not in self.pending:
                     self.queue.put_nowait(target)
                     self.pending.add(target)
@@ -283,7 +305,7 @@ class ReportImageExporter:
         try:
             browser = browser_executable()
             if not browser:
-                raise RuntimeError('PNG 저장용 Microsoft Edge 또는 Chrome을 찾지 못했습니다.')
+                raise RuntimeError('리포트 이미지 저장용 Microsoft Edge 또는 Chrome을 찾지 못했습니다.')
             page = render_html(self.overlay._html(), report, state, images).replace('__TOKEN__', token)
             with self.lock:
                 self.jobs[token] = page
@@ -306,7 +328,11 @@ class ReportImageExporter:
                 with self.lock:
                     if token not in self.ready:
                         raise RuntimeError('리포트 글꼴·초상화 렌더링 완료를 확인하지 못했습니다.')
-                save_png(shot, candidate, token)
+                image_format = Path(target).suffix.lower()[1:]
+                if image_format == 'png':
+                    save_png(shot, candidate, token)
+                else:
+                    save_report_image(shot, candidate, token, image_format, job.get('quality', 92))
                 with self.lock:
                     if self.latest.get(target) is not job:
                         return False
@@ -321,17 +347,31 @@ class ReportImageExporter:
 
 
 def create_settings_panel(cfg, parent, changed, test_callback):
-    from PyQt6.QtWidgets import QGroupBox, QVBoxLayout, QCheckBox, QLineEdit, QPushButton, QFileDialog, QLabel, QHBoxLayout
+    from PyQt6.QtWidgets import QGroupBox, QVBoxLayout, QCheckBox, QLineEdit, QPushButton, QFileDialog, QLabel, QHBoxLayout, QComboBox, QSpinBox
     panel = QGroupBox('경기 종료리포트 이미지 저장', parent)
     layout = QVBoxLayout(panel)
-    enabled = QCheckBox('경기 전체리포트를 PNG로 자동저장')
+    enabled = QCheckBox('경기 전체리포트 이미지 자동저장')
     enabled.setChecked(bool(getattr(cfg, 'report_image_enabled', True)))
     folder = QLineEdit(str(getattr(cfg, 'report_image_dir', '') or ''))
     folder.setPlaceholderText('비워 두면 프로그램 폴더의 ReportImages에 저장')
     browse = QPushButton('폴더 선택')
     row = QHBoxLayout(); row.addWidget(folder); row.addWidget(browse)
     layout.addWidget(enabled); layout.addLayout(row)
-    hint = QLabel('1920×1080 PNG · 날짜별 폴더에 001.png, 002.png 순서로 저장합니다.\n'
+    options = image_export_options(cfg)
+    image_format = QComboBox()
+    for label, value in (('PNG (무손실)', 'png'), ('JPG (공유용)', 'jpg'), ('WebP (작은 용량)', 'webp')):
+        image_format.addItem(label, value)
+    image_format.setCurrentIndex(image_format.findData(options['format']))
+    quality = QSpinBox()
+    quality.setRange(1, 100)
+    quality.setValue(options['quality'])
+    quality.setEnabled(options['format'] != 'png')
+    format_row = QHBoxLayout()
+    format_row.addWidget(QLabel('저장 형식')); format_row.addWidget(image_format)
+    format_row.addWidget(QLabel('JPG·WebP 품질')); format_row.addWidget(quality)
+    format_row.addStretch()
+    layout.addLayout(format_row)
+    hint = QLabel('1920×1080 · 날짜별 폴더에 001, 002 순서로 저장합니다.\n'
                   '같은 날에는 앱이나 방송을 다시 시작해도 번호가 이어집니다.\n'
                   '실제 종료리포트가 나올 때 별도 작업으로 저장합니다. Edge/Chrome이 필요하며 방송 화면은 건드리지 않습니다.')
     hint.setWordWrap(True); layout.addWidget(hint)
@@ -340,10 +380,14 @@ def create_settings_panel(cfg, parent, changed, test_callback):
     def save(*_):
         cfg.report_image_enabled = enabled.isChecked()
         cfg.report_image_dir = folder.text().strip()
+        cfg.report_image_format = image_format.currentData()
+        cfg.report_image_quality = quality.value()
+        quality.setEnabled(cfg.report_image_format != 'png')
         changed()
     def choose():
-        value = QFileDialog.getExistingDirectory(panel, '리포트 PNG 저장 폴더', folder.text())
+        value = QFileDialog.getExistingDirectory(panel, '리포트 이미지 저장 폴더', folder.text())
         if value:
             folder.setText(value)
     browse.clicked.connect(choose); enabled.toggled.connect(save); folder.textChanged.connect(save)
+    image_format.currentIndexChanged.connect(save); quality.valueChanged.connect(save)
     return panel

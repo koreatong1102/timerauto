@@ -3208,7 +3208,7 @@ html,body{
 .rrFighter.red .rrNameLine{justify-content:flex-end;}
 .rrResultBadge{flex:0 0 auto;padding:12px 24px 11px;border-radius:6px;font-size:40px;line-height:1;font-weight:1000;font-style:italic;letter-spacing:3px;text-shadow:0 2px 3px #000;animation:rrResultBadgeIn .42s cubic-bezier(.16,1,.3,1) both;}
 .rrResultBadge.win{color:#fff4bd;border:1px solid #ffe082;background:linear-gradient(180deg,#9a6400,#3d2600);box-shadow:0 0 16px rgba(255,193,7,.55),inset 0 1px 0 rgba(255,255,255,.35);}
-.rrResultBadge.method{font-size:30px;font-style:normal;letter-spacing:1px;padding-inline:15px;white-space:nowrap;}
+.rrResultBadge.method{font-size:26px;font-style:normal;letter-spacing:.5px;padding-inline:12px;white-space:nowrap;}
 .rrNameLine .rrNameBig{min-width:0;overflow-wrap:anywhere;}
 .rrResultBadge.draw{color:#f8fafc;border:1px solid #d7dee8;background:linear-gradient(180deg,#536170,#1d2732);box-shadow:0 0 14px rgba(203,213,225,.42),inset 0 1px 0 rgba(255,255,255,.30);}
 @keyframes rrResultBadgeIn{0%{opacity:0;transform:translateY(-7px) scale(.72)}70%{opacity:1;transform:translateY(1px) scale(1.08)}100%{opacity:1;transform:translateY(0) scale(1)}}
@@ -3896,7 +3896,7 @@ function rrV4Fighter(side,data,opp,s,winner,leader,isFinal,showResult,winMethod)
   const win=String(winner||'').toLowerCase()===side;
   const draw=showResult&&String(winner||'').toLowerCase()==='draw';
   const methodLabel=showResult&&isFinal&&win?winMethod:'';
-  const resultText=showResult?(draw?'DRAW':(win?(methodLabel||'WIN'):'')):'';
+  const resultText=showResult?(draw?'DRAW':(win?(methodLabel?'WIN · '+methodLabel:'WIN'):'')):'';
   const resultBadge=resultText?'<span class="rrResultBadge '+(draw?'draw':'win')+(methodLabel?' method':'')+'">'+escapeHtml(resultText)+'</span>':'';
   const style=Object.assign({},data.fightStyle||{});
   const styleLabel=String(style.label||'').trim();
